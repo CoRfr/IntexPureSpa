@@ -45,6 +45,69 @@ No hardware modification and used with Smart Home (optimized for [Jeedom](www.je
 
 ![ESP32 to LC12s](Docs/Image/Pinouts_ESP32-LC12s_v1.jpg)
 
+## Variant: LilyGO TTGO T-Display V1.1
+
+The original ESP32 pinout above (GPIO 16/17/18/19) doesn't work on the
+**LilyGO TTGO T-Display V1.1** — those GPIOs are wired internally to the
+ST7789 LCD and aren't exposed on the headers. This variant remaps the LC12s
+to right-side header pins, and (optionally) drives the onboard LCD to show
+status:
+
+| LC12s | TTGO T-Display GPIO | Notes |
+|-------|---------------------|-------|
+| GND   | GND                 |       |
+| CS    | GPIO27              | output (DO_CS) |
+| SET   | GPIO26              | output (DO_SET) |
+| TX    | GPIO25              | ESP32 Serial2 RX |
+| RX    | GPIO33              | ESP32 Serial2 TX |
+| VCC   | 3V3                 |       |
+
+All four signal lines sit on a contiguous block of right-side header pins.
+None are boot-strap pins (avoids GPIO 2 / 12 / 15) so flashing isn't
+affected.
+
+This branch hardcodes the TTGO pinout (replacing the upstream `19/18` pin
+values for ESP32) and pulls in `TFT_eSPI` for LCD support. If building for
+a non-TTGO ESP32, you'd need to revert the `DO_SET`/`DO_CS` defines, the
+`Serial2.begin(...)` call, and remove the `TFT_eSPI`/`tft.*` blocks. LCD
+support in `Spa.ino` is additionally gated behind `LCD_ENABLED`.
+
+### Optional LCD support
+
+Each sketch shows progress on the 240×135 ST7789:
+
+- **SearchChannel.ino** — large hex display of the channel currently being
+  scanned. Watch the LC12s LED for fast-blink to know when the channel
+  matches your spa, then read the value off the LCD.
+- **SearchNetworkId.ino** — channel, current network ID being tested, and
+  elapsed `HH:MM:SS` since scan start. On success the screen turns green and
+  shows the found channel + network ID, so you can read it off after a
+  multi-hour run without a serial cable attached.
+- **Spa.ino** — actual/setpoint temperature, power/bubble/filter/heater
+  state, WiFi RSSI, MQTT connection health, and an error code in red if
+  non-zero. Refreshes whenever a new status frame arrives from the pump.
+
+LCD support requires the `TFT_eSPI` library (Arduino Library Manager). After
+installing, edit `~/Arduino/libraries/TFT_eSPI/User_Setup_Select.h`:
+
+- Comment out `#include <User_Setup.h>`
+- Uncomment `#include <User_Setups/Setup25_TTGO_T_Display.h>`
+
+### Build
+
+Verified against `arduino-cli` with `esp32:esp32` core 2.0.17 and the
+`esp32:esp32:lilygo_t_display` board target.
+
+```bash
+arduino-cli lib install EspMQTTClient arduino-timer TFT_eSPI
+arduino-cli compile --fqbn esp32:esp32:esp32 src/Tools/SearchChannel/
+arduino-cli compile --fqbn esp32:esp32:esp32 src/Tools/SearchNetworkId/
+arduino-cli compile --fqbn esp32:esp32:esp32 src/Spa/
+```
+
+(Note: upload uses `esp32:esp32:esp32` — the `lilygo_t_display` board variant
+in core 2.0.17 has a buggy upload recipe.)
+
 ## Channel and Network id detection
 
 The channel and the network id are unique for each spa, specialy the network id. Unfortunately, I am not yet able to read these parameters from the pump controller.

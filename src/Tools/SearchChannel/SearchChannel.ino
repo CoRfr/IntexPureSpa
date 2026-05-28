@@ -27,7 +27,7 @@ uint8_t test= 0x00;
 
 
 
-#if defined (__AVR__) 
+#if defined (__AVR__)
 #include <SoftwareSerial.h>
 SoftwareSerial mySerial(2, 4); // RX, TX
 // Output defines
@@ -35,22 +35,35 @@ SoftwareSerial mySerial(2, 4); // RX, TX
 #define DO_CS     5
 #elif defined (ESP32)
 #define mySerial   Serial2
-#define DO_SET    19
-#define DO_CS     18
+#define DO_SET    26
+#define DO_CS     27
+#include <TFT_eSPI.h>
+TFT_eSPI tft = TFT_eSPI();
 #endif
 
 
 void setup() {
-  mySerial.begin(9600);
+  mySerial.begin(9600, SERIAL_8N1, 25, 33);
   Serial.begin(115200);
 
   pinMode(DO_SET, OUTPUT);        // SET
   pinMode(DO_CS, OUTPUT);        // CS - можно просто соединить с GND
   delay(1000);
-  
-  digitalWrite(DO_CS, LOW);     // притягиваем к массе 
+
+  digitalWrite(DO_CS, LOW);     // притягиваем к массе
   digitalWrite(DO_SET, LOW);
   delay(100);
+
+#if defined (ESP32)
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextSize(3);
+  tft.setCursor(0, 0);
+  tft.println("Spa channel");
+  tft.println("scan...");
+#endif
 
  // querryversion();
 
@@ -60,8 +73,17 @@ void setup() {
 void loop() {
 
   SetSettingsChannel(test++);
-  Serial.print("Channel "); 
+  Serial.print("Channel ");
   Serial.println(test-1, HEX);
+#if defined (ESP32)
+  tft.fillRect(0, 80, 240, 60, TFT_BLACK);
+  tft.setCursor(0, 80);
+  tft.setTextSize(4);
+  tft.print("0x");
+  if (test-1 < 0x10) tft.print("0");
+  tft.println(test-1, HEX);
+  tft.setTextSize(3);
+#endif
   delay(1000);
 }
 

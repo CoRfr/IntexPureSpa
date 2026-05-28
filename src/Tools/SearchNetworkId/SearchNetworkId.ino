@@ -39,19 +39,22 @@ SoftwareSerial mySerial(2, 4); // RX, TX
 #define DO_CS     5
 #elif defined (ESP32)
 #define mySerial   Serial2
-#define DO_SET    19
-#define DO_CS     18
+#define DO_SET    26
+#define DO_CS     27
+#include <TFT_eSPI.h>
+TFT_eSPI tft = TFT_eSPI();
+unsigned long ScanStartMs;
 #endif
 
 unsigned long LastTimeReciveData;
-uint16_t SearchNetworkIdDataCount; 
+uint16_t SearchNetworkIdDataCount;
 bool datareceived;
 bool NetworkIdOk;
 
 
 
 void setup() {
-  mySerial.begin(9600);
+  mySerial.begin(9600, SERIAL_8N1, 25, 33);
   Serial.begin(115200);
   pinMode(DO_SET, OUTPUT);        // SET
   pinMode(DO_CS, OUTPUT);        // CS 
@@ -71,6 +74,23 @@ void setup() {
 #endif
   Serial.println(F(""));
   Serial.println(F("-----------------------------------------------------------"));
+
+#if defined (ESP32)
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setCursor(0, 0);
+  tft.printf("Ch: 0x%02X\n", Channel);
+#ifdef SEARCH_NETWORK_ID
+  tft.println("NetID scan");
+#else
+  tft.println("Channel check");
+  tft.println("LC12s LED?");
+#endif
+  ScanStartMs = millis();
+#endif
 
   ChangeSettings(idtosend++);
  
@@ -108,7 +128,7 @@ char res[5];
         uint16_t YourNetworkId = idtosend-1;
         sprintf(&res[0],"%02X",YourNetworkId);
         Serial.println (F(""));
-        Serial.println (F("-----------------------------------------------------------")); 
+        Serial.println (F("-----------------------------------------------------------"));
         Serial.println (F(""));
         Serial.println (F("          Your network id is :"));
         Serial.println (F(""));
@@ -116,7 +136,16 @@ char res[5];
         Serial.write(res);
         Serial.println (F(""));
         Serial.println (F(""));
-        Serial.println (F("-----------------------------------------------------------")); 
+        Serial.println (F("-----------------------------------------------------------"));
+#if defined (ESP32)
+        tft.fillScreen(TFT_GREEN);
+        tft.setTextColor(TFT_BLACK, TFT_GREEN);
+        tft.setTextSize(3);
+        tft.setCursor(0, 0);
+        tft.println("FOUND!");
+        tft.printf("Ch:  0x%02X\n", Channel);
+        tft.printf("NID: 0x%04X\n", YourNetworkId);
+#endif
      }
       LastTimeReciveData =millis(); 
      }
@@ -190,7 +219,21 @@ void ChangeSettings(uint16_t id){
   }
  delay(1000);
  digitalWrite(DO_SET, HIGH);
- 
+
+#if defined (ESP32)
+  if (!NetworkIdOk) {
+    uint32_t elapsed = (millis() - ScanStartMs) / 1000;
+    uint32_t hh = elapsed / 3600;
+    uint32_t mm = (elapsed % 3600) / 60;
+    uint32_t ss = elapsed % 60;
+    tft.fillRect(0, 50, 240, 90, TFT_BLACK);
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.setTextSize(2);
+    tft.setCursor(0, 50);
+    tft.printf("ID:  0x%04X\n", id);
+    tft.printf("t:   %02u:%02u:%02u", hh, mm, ss);
+  }
+#endif
 }
 
 void querryversion(){

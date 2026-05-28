@@ -43,7 +43,7 @@
 *   S E L E C T    Y O U R   S P A   M O D E L 
 *  
 ********************************************************/
-//#define _28458_28462_   // For spa model #28458 #28462 #28457(US) #28461(US)
+#define _28458_28462_   // For spa model #28458 #28462 #28457(US) #28461(US)
 //#define _28442_28440_   // For spa Model #28442 #28440
 
 #if  defined (_28458_28462_) &&  defined (_28442_28440_)
@@ -111,12 +111,15 @@ SoftwareSerial mySerial(2, 4); // RX, TX
 #define DO_CS     5
 #elif defined (ESP32)
 #define mySerial   Serial2
-#define DO_SET    19
-#define DO_CS     18
+#define DO_SET    26
+#define DO_CS     27
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
+#include <TFT_eSPI.h>
+TFT_eSPI tft = TFT_eSPI();
+#define LCD_ENABLED 1
 #endif
 
 //Version and date
@@ -240,9 +243,20 @@ bool StateSanitizer;
 
 //Setup
 void setup() {
- 
-  mySerial.begin(9600);
+
+  mySerial.begin(9600, SERIAL_8N1, 25, 33);
   Serial.begin(115200);
+
+#ifdef LCD_ENABLED
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setCursor(0, 0);
+  tft.println("IntexSpa boot");
+  tft.println("WiFi connecting");
+#endif
 
   Serial.println(F("----------------------------------------------------------------------------------------------------------------------")); 
   Serial.println(F(""));
@@ -709,6 +723,40 @@ void onConnectionEstablished()
 #endif
 
 // manage the data recived from the pump and send it to the home autmation software over MQTT
+#ifdef LCD_ENABLED
+void DrawLcd() {
+  static uint32_t last = 0;
+  if (millis() - last < 500) return;
+  last = millis();
+
+  bool power   = Data[BYTE_STATUS_COMMAND] & VALUE_CONTROLLER_ON;
+  bool bubble  = Data[BYTE_STATUS_COMMAND] & VALUE_BUBBLE_ON;
+  bool filter  = Data[BYTE_STATUS_COMMAND] & VALUE_WATER_FILTER_ON;
+  bool heatOn  = Data[BYTE_STATUS_COMMAND] & VALUE_HEATER_ON;
+  bool heatStb = Data[BYTE_STATUS_COMMAND] & VALUE_HEATER_STANDBY;
+  uint8_t actT = Data[BYTE_ACTUAL_TEMPERATURE];
+  uint8_t setT = Data[BYTE_SETPOINT_TEMPERATURE];
+  uint8_t err  = Data[BYTE_ERROR];
+  bool unitF   = Data[BYTE_STATUS_STATUS] & VALUE_FARENHEIT;
+
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextSize(3);
+  tft.setCursor(0, 0);
+  tft.printf("%d/%d%c\n", actT, setT, unitF ? 'F' : 'C');
+  tft.setTextSize(2);
+  tft.printf("Pwr:%s Filt:%s\n", power ? "ON " : "off", filter ? "ON" : "off");
+  tft.printf("Bub:%s Heat:%s\n", bubble ? "ON " : "off",
+                                  heatOn ? "ON" : heatStb ? "SB" : "of");
+  tft.printf("WiFi:%ddBm\n", WiFi.RSSI());
+  tft.printf("MQTT:%s\n", client.isConnected() ? "OK" : "DOWN");
+  if (err) {
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+    tft.printf("ERR: 0x%02X\n", err);
+  }
+}
+#endif
+
 void DataManagement (){
 #ifdef DEBUG_PUMP_DATA
     char res[5]; 
@@ -796,6 +844,10 @@ void DataManagement (){
   else{
     CommandRecived = false;
   }
+
+#ifdef LCD_ENABLED
+  DrawLcd();
+#endif
 }
 
 //manage send temperature to pump
