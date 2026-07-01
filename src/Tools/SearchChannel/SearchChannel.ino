@@ -22,7 +22,7 @@
  * |__________________o| VCC       3.3V
  *
  *   LC12s LED  -> GPIO32  (edge-count = PHY RF carrier activity)
- *   Tickle pad -> GPIO13  (foil on a capacitive spa button, keeps spa TXing)
+ *   Tickle pad -> GPIO21  (foil on a capacitive spa button, keeps spa TXing)
 */
 
 uint8_t test= 0x00;
@@ -33,7 +33,7 @@ uint32_t totalEdges = 0;     // lifetime LED edges seen on LED_SENSE_PIN
 const uint16_t LISTEN_MS = 1500;        // sample window per channel
 const uint16_t LOCK_THRESHOLD = 20;     // LED edges in LISTEN_MS to consider a hit
 #define LED_SENSE_PIN 32                 // wire LC12s LED -> GPIO32
-#define TICKLE_PIN 13                    // foil pad on a capacitive spa button -> GPIO13
+#define TICKLE_PIN 21                    // foil pad on a capacitive spa button -> GPIO21
 #define TICKLE_HALF_PERIOD_MS 400        // toggle ~1.25Hz to mimic press/release
 
 
@@ -51,9 +51,6 @@ SoftwareSerial mySerial(2, 4); // RX, TX
 #include <TFT_eSPI.h>
 TFT_eSPI tft = TFT_eSPI();
 
-#include <WiFi.h>
-#include <ESPmDNS.h>
-#include <ArduinoOTA.h>
 #include "EspMQTTClient.h"
 EspMQTTClient client(
   "TheFrenchConnection-IoT",          // WiFi SSID
@@ -66,17 +63,12 @@ EspMQTTClient client(
 );
 unsigned long LastMqttPublish;
 #define MQTT_PUBLISH_MS 3000
-bool otaReady = false;
+#define otaReady (client.isConnected())   // OTA is up whenever WiFi/MQTT is
 
-void setupOTA() {
-  ArduinoOTA.setHostname("intex-spa");
-  ArduinoOTA.begin();
-  otaReady = true;
-}
-
-// Required by EspMQTTClient. Start OTA once WiFi/MQTT is up.
+// Required by EspMQTTClient. OTA is enabled in setup() via enableOTA();
+// EspMQTTClient itself brings ArduinoOTA up on WiFi connect and services it
+// inside client.loop(), so we don't manage ArduinoOTA.begin()/handle() here.
 void onConnectionEstablished() {
-  if (!otaReady) setupOTA();
   client.publish("IntexSpa/chsearch/online", "1", true);
 }
 #endif
@@ -98,6 +90,8 @@ void setup() {
   delay(100);
 
 #if defined (ESP32)
+  client.enableDebuggingMessages();  // print WiFi/MQTT/OTA connection sequence to serial
+  client.enableOTA("intexspaOTA");   // ArduinoOTA via EspMQTTClient, pw intexspaOTA
   tft.init();
   tft.setRotation(1);
   tft.fillScreen(TFT_BLACK);
@@ -150,8 +144,7 @@ void setup() {
 
 void loop() {
 #if defined (ESP32)
-  client.loop();
-  if (otaReady) ArduinoOTA.handle();
+  client.loop();   // services MQTT + ArduinoOTA (enabled via enableOTA)
 #endif
 
   uint8_t ch = test;
@@ -165,6 +158,7 @@ void loop() {
   int last = digitalRead(LED_SENSE_PIN);
   uint32_t deadline = millis() + LISTEN_MS;
   uint32_t nextTickle = millis() + TICKLE_HALF_PERIOD_MS;
+  uint32_t nextService = millis() + 100;
   while ((int32_t)(millis() - deadline) < 0) {
     int now = digitalRead(LED_SENSE_PIN);
     if (now != last) {
@@ -177,6 +171,14 @@ void loop() {
       digitalWrite(TICKLE_PIN, !digitalRead(TICKLE_PIN));
       nextTickle = millis() + TICKLE_HALF_PERIOD_MS;
     }
+#if defined (ESP32)
+    // Service MQTT/OTA during the long sample window so they don't starve.
+    // (edge-counting continues; client.loop() is quick when idle)
+    if ((int32_t)(millis() - nextService) >= 0) {
+      client.loop();
+      nextService = millis() + 100;
+    }
+#endif
     delayMicroseconds(200);   // ~5kHz sample rate, plenty for LED blink
   }
   int lvl = digitalRead(LED_SENSE_PIN);   // current GPIO32 level
