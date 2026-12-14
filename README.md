@@ -1,7 +1,9 @@
 # Intex® PureSpa remote control for Home Automation
 
-**Control your PureSpa over MQTT or MySensors *(comming soon)*** for  **#28458, #28462, 28457(US), #28461(US) & #28442, #28440**. 
+**Control your PureSpa over MQTT or MySensors *(comming soon)*** for **#28458, #28462, 28457(US), #28461(US) & #28442, #28440** (legacy protocol) and **2021–2024 `SC-WF20` models such as #28449EP** (`01 02 55 AA` protocol).
 No hardware modification and used with Smart Home (optimized for [Jeedom](www.jeedom.com) & [Home Assistant](https://www.home-assistant.io)).
+
+> **2021–2024 Wi-Fi PureSpa (`SC-WF20` / `01 02 55 AA` protocol, Issue #62):** Use `src/Spa2021/Spa2021.ino` and `src/Tools/SearchSpa2021/SearchSpa2021.ino` (PlatformIO environments `spa2021`, `spa2021-ttgo`, `search2021`, `search2021-ttgo`) — see [Docs/Protocol_2021_SC-WF20.md](Docs/Protocol_2021_SC-WF20.md) and `src/HomeAutomation/HomeAssistant2021/configuration.yaml`. Legacy 2019–2020 spas continue using `src/Spa/Spa.ino` unchanged.
 
 ## Pictures & Videos
 ![ESP32 to LC12s](Docs/Image/App_2-small.jpg)

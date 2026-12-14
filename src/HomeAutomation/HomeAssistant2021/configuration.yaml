@@ -1,0 +1,112 @@
+# Home Assistant MQTT configuration for 2021-2024 Intex PureSpa (SC-WF20 / `01 02 55 AA`)
+# Compatible with src/Spa2021/Spa2021.ino
+#
+# Paste under `mqtt:` in Home Assistant's configuration.yaml.
+
+mqtt:
+  climate:
+    - name: null
+      unique_id: intex_spa_rf_climate
+      device: &hot_tub_device
+        identifiers:
+          - intex_purespa_scwf20_rf
+        name: "Hot Tub"
+        manufacturer: "Intex"
+        model: "PureSpa SC-WF20 (LC12s RF Bridge)"
+      availability_topic: "IntexSpa/availability"
+      payload_available: "online"
+      payload_not_available: "offline"
+      modes:
+        - "off"
+        - "heat"
+      mode_state_topic: "IntexSpa/state"
+      mode_state_template: "{{ value_json.hvac_mode }}"
+      mode_command_topic: "IntexSpa/cmd/hvac_mode"
+      action_topic: "IntexSpa/state"
+      action_template: "{{ value_json.hvac_action }}"
+      current_temperature_topic: "IntexSpa/state"
+      current_temperature_template: "{{ value_json.water_temp if (value_json.water_temp | int(0)) > 0 else none }}"
+      temperature_state_topic: "IntexSpa/state"
+      temperature_state_template: "{{ value_json.target_temp if value_json.target_temp is defined else none }}"
+      temperature_command_topic: "IntexSpa/cmd/target_temp"
+      temperature_unit: C
+      min_temp: 20
+      max_temp: 40
+      temp_step: 1
+      precision: 1.0
+  switch:
+    - name: "Power"
+      unique_id: intex_spa_rf_power
+      device: *hot_tub_device
+      icon: mdi:power
+      availability_topic: "IntexSpa/availability"
+      state_topic: "IntexSpa/state"
+      value_template: "{{ value_json.power }}"
+      command_topic: "IntexSpa/cmd/power"
+      payload_on: "ON"
+      payload_off: "OFF"
+    - name: "Filter"
+      unique_id: intex_spa_rf_filter
+      device: *hot_tub_device
+      icon: mdi:air-filter
+      availability_topic: "IntexSpa/availability"
+      state_topic: "IntexSpa/state"
+      value_template: "{{ value_json.filter }}"
+      command_topic: "IntexSpa/cmd/filter"
+      payload_on: "ON"
+      payload_off: "OFF"
+    - name: "Sanitizer"
+      unique_id: intex_spa_rf_sanitizer
+      device: *hot_tub_device
+      icon: mdi:shimmer
+      availability_topic: "IntexSpa/availability"
+      state_topic: "IntexSpa/state"
+      value_template: "{{ value_json.sanitizer }}"
+      command_topic: "IntexSpa/cmd/sanitizer"
+      payload_on: "ON"
+      payload_off: "OFF"
+    - name: "Bubbles"
+      unique_id: intex_spa_rf_bubbles
+      device: *hot_tub_device
+      icon: mdi:chart-bubble
+      availability_topic: "IntexSpa/availability"
+      state_topic: "IntexSpa/state"
+      value_template: "{{ value_json.bubbles }}"
+      command_topic: "IntexSpa/cmd/bubbles"
+      payload_on: "ON"
+      payload_off: "OFF"
+  binary_sensor:
+    - name: "Locked"
+      unique_id: intex_spa_rf_locked
+      device: *hot_tub_device
+      device_class: lock
+      availability_topic: "IntexSpa/availability"
+      state_topic: "IntexSpa/state"
+      value_template: "{{ value_json.locked }}"
+      payload_on: "OFF"
+      payload_off: "ON"
+  sensor:
+    - name: "Error"
+      unique_id: intex_spa_rf_error
+      device: *hot_tub_device
+      icon: mdi:alert-circle-outline
+      availability_topic: "IntexSpa/availability"
+      state_topic: "IntexSpa/state"
+      value_template: "{{ value_json.error }}"
+    - name: "Current Temperature"
+      unique_id: intex_spa_rf_current_temp
+      device: *hot_tub_device
+      device_class: temperature
+      state_class: measurement
+      unit_of_measurement: "°C"
+      availability_topic: "IntexSpa/availability"
+      state_topic: "IntexSpa/state"
+      value_template: "{{ value_json.water_temp if (value_json.water_temp | int(0)) > 0 else none }}"
+    - name: "Target Temperature"
+      unique_id: intex_spa_rf_target_temp
+      device: *hot_tub_device
+      device_class: temperature
+      unit_of_measurement: "°C"
+      availability_topic: "IntexSpa/availability"
+      state_topic: "IntexSpa/state"
+      value_template: "{{ value_json.target_temp if value_json.target_temp is defined else none }}"
