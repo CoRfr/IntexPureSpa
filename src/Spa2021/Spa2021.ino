@@ -470,11 +470,16 @@ static bool sendButtonPress(uint16_t code) {
   return pressAcked;
 }
 
-// Hold a button at the real tablet's exact ~107ms cadence (used for 3-5s Lock/Unlock)
+// Hold a button (used for ~4s Lock/Unlock).
+// When the physical tablet is asleep, match its ~105ms repeat cadence.
+// When the physical tablet is awake (e.g. docked), it eavesdrops on 04 02 ACKs and
+// injects 04 82 00 00 (Release), so switch to a tight 25ms burst to out-race it.
 static bool holdButton(uint16_t code, uint32_t durationMs, bool stopWhenUnlocked) {
+  bool tabletAwake = !spa.linkAsleep && spa.lastAck81Ms > 0 && ((millis() - spa.lastAck81Ms) <= 4500);
   wakeLinkIfAsleep();
   proxyAckUntilMs = millis() + durationMs + 5000;
 
+  uint32_t cadenceMs = tabletAwake ? 25 : 105;
   uint32_t start = millis();
   uint16_t sent = 0;
   uint16_t acked = 0;
@@ -486,12 +491,20 @@ static bool holdButton(uint16_t code, uint32_t durationMs, bool stopWhenUnlocked
     lastBtnAck = 0xFFFF;
     sendRawBtnFrame(code);
     sent++;
-    pumpRxUntil(90, code, false);
-    if (gotBtnAck && lastBtnAck == code) acked++;
-    // Match real tablet ~107ms inter-frame spacing while still draining RX
-    uint32_t elapsed = millis() - iterStart;
-    if (elapsed < 105) {
-      pumpRxUntil(105 - elapsed, 0xFFFF, false);
+    if (tabletAwake) {
+      // Tight burst: drain RX briefly without stalling 90ms for ACK
+      uint32_t elapsed = millis() - iterStart;
+      if (elapsed < cadenceMs) {
+        pumpRxUntil(cadenceMs - elapsed, 0xFFFF, false);
+      }
+      if (gotBtnAck && lastBtnAck == code) acked++;
+    } else {
+      pumpRxUntil(90, code, false);
+      if (gotBtnAck && lastBtnAck == code) acked++;
+      uint32_t elapsed = millis() - iterStart;
+      if (elapsed < cadenceMs) {
+        pumpRxUntil(cadenceMs - elapsed, 0xFFFF, false);
+      }
     }
     client.loop();
   }
@@ -499,9 +512,10 @@ static bool holdButton(uint16_t code, uint32_t durationMs, bool stopWhenUnlocked
   pumpRxUntil(150, BTN_RELEASE, false);
   pumpRxUntil(400, 0xFFFF, false);
 
-  char buf[140];
-  snprintf(buf, sizeof(buf), "hold_tx code=0x%04X ms=%lu sent=%u ack=%u locked=%d led=%02X/%02X->%02X/%02X",
-           code, (unsigned long)(millis() - start), sent, acked,
+  char buf[160];
+  snprintf(buf, sizeof(buf), "hold_tx code=0x%04X awake=%d cad=%lu ms=%lu sent=%u ack=%u locked=%d led=%02X/%02X->%02X/%02X",
+           code, tabletAwake ? 1 : 0, (unsigned long)cadenceMs,
+           (unsigned long)(millis() - start), sent, acked,
            spa.locked ? 1 : 0, startLedA, startLedB, spa.ledA, spa.ledB);
   debugLog(String(buf));
   return (!stopWhenUnlocked || !spa.locked);
