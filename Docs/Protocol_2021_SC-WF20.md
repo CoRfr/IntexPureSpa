@@ -52,7 +52,7 @@ Payload bytes `[6..7]` are a big-endian 16-bit button bitmask, followed ~65–80
 | `02 00` | Sanitizer (cycles `03H → 05H → 08H → OFF → 03H`; pause ~6–9 s to commit) |
 | `20 00` | Bubbles |
 | `40 00` | Power |
-| `04 00` | Lock / Unlock (repeat every ~105 ms for ~4 s to toggle auto-lock) |
+| `04 00` | Lock / Unlock (hold ~4 s; ~105 ms cadence when tablet is asleep, **25 ms burst** when physical tablet is awake/docked because an awake tablet eavesdrops on `04 02` ACKs and injects `04 82 00 00` Release) |
 | `00 00` | Release |
 
 ### 8-Byte Sleep / Wake Handshake (`L=0x03`, `type=0x8E`/`0x0E`)
