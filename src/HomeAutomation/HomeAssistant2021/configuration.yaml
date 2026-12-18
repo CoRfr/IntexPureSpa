@@ -93,6 +93,13 @@ mqtt:
       availability_topic: "IntexSpa/availability"
       state_topic: "IntexSpa/state"
       value_template: "{{ value_json.error }}"
+    - name: "Bridge Error"
+      unique_id: intex_spa_rf_bridge_error
+      device: *hot_tub_device
+      icon: mdi:alert-outline
+      availability_topic: "IntexSpa/availability"
+      state_topic: "IntexSpa/state"
+      value_template: "{{ value_json.last_error | default('none') }}"
     - name: "Current Temperature"
       unique_id: intex_spa_rf_current_temp
       device: *hot_tub_device

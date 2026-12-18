@@ -18,7 +18,7 @@ This PR adds full support in **`src/Spa2021/Spa2021.ino`** and **`src/Tools/Sear
 
 ### 16-Byte Display & LED Frame (`L=0x0B`, `type=0x01` Pump→Tablet, `0x81` Tablet ACK ~39 ms later)
 
-Sent every **~2.11 s** while the tablet is awake:
+Sent every **~2.11 s** while the tablet is awake (and immediately following button presses during blinking target-temp / timer edit mode). `Spa2021.ino` waits for a fresh `0B 01` frame between temperature and sanitizer steps to prevent overshooting on stale readings:
 
 | Byte | Meaning |
 |---|---|
@@ -58,6 +58,7 @@ Payload bytes `[6..7]` are a big-endian 16-bit button bitmask, followed ~65–80
 ### 8-Byte Sleep / Wake Handshake (`L=0x03`, `type=0x8E`/`0x0E`)
 
 - **Tablet asleep (after ~20 min idle):** Tablet sends `01 02 55 AA 03 8E 55 E5` every ~10 s; pump replies `01 02 55 AA 03 0E 55 65`. No `0B 01` status frames are sent while asleep.
+- **RF availability timeout (`RF_OFFLINE_MS = 120000`):** `Spa2021.ino` waits 120 s without any valid RF frame before publishing `offline`, preventing false `unavailable` flaps during 10 s sleep polls (trade-off: a real RF/power outage takes 2 minutes to appear as `offline` in Home Assistant).
 - **Wake pump:** Sending `01 02 55 AA 03 8E AA 3A` wakes the pump (`01 02 55 AA 03 0E AA BA`). While driving the pump with the physical tablet asleep, `Spa2021.ino` sends a proxy `0B 81` ACK 65 ms after each `0B 01` frame (cancelled if the real tablet ACKs at ~39 ms) to prevent 10×/s retransmission bursts.
 
 ---
@@ -74,7 +75,7 @@ Payload bytes `[6..7]` are a big-endian 16-bit button bitmask, followed ~65–80
 
 ## 3. Building & Flashing (PlatformIO)
 
-1. Copy `src/secrets.example.h` → `src/secrets.h` and set your Wi-Fi, MQTT, and (once discovered) `DEFAULT_CHANNEL` / `DEFAULT_NETWORK_ID`.
+1. Copy `src/secrets.example.h` → `src/secrets.h` and set your Wi-Fi, MQTT, and (once discovered) `DEFAULT_CHANNEL` / `DEFAULT_NETWORK_ID`. Leave `SPA_OTA_PASSWORD` empty to keep OTA disabled, or set a strong unique password to enable ArduinoOTA. Optional debug MQTT commands (`IntexSpa/cmd/raw_tx`, `IntexSpa/cmd/config`) are disabled by default and can be enabled at compile time with `-DSPA_ENABLE_DEBUG_CMDS`.
 2. Build with PlatformIO:
 
 ```bash

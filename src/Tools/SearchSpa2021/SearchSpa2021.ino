@@ -65,11 +65,7 @@
 #ifndef SPA_MQTT_PASSWORD
 #define SPA_MQTT_PASSWORD  "changeme"
 #endif
-#ifndef SPA_OTA_PASSWORD
-#define SPA_OTA_PASSWORD   "intexspaOTA"
-#endif
-
-#define FW_VERSION            "search2021-v1"
+#define FW_VERSION            "search2021-v2"
 #define mySerial              Serial2
 #ifndef PIN_RX2
 #define PIN_RX2               16
@@ -823,14 +819,31 @@ static size_t confirmWindowOnId(uint8_t ch, uint8_t baudCode, uint16_t netId, Pr
   return collectRxClean(rxBuf, 0, maxLen, 2600);
 }
 
+static bool parseHexU16(const String &raw, uint16_t &out) {
+  String s = raw;
+  s.trim();
+  if (s.length() == 0) return false;
+  char *end = nullptr;
+  unsigned long val = strtoul(s.c_str(), &end, 16);
+  if (end == s.c_str() || *end != '\0' || val > 0xFFFFUL) return false;
+  out = (uint16_t)val;
+  return true;
+}
+
 static void runSniffCmd(const String &cmd) {
   // Format: sniff:<ch_hex>:<netid_hex>:<ms>[:poll]
   int p1 = cmd.indexOf(':');
   int p2 = cmd.indexOf(':', p1 + 1);
   int p3 = cmd.indexOf(':', p2 + 1);
   if (p1 < 0 || p2 < 0) return;
-  uint8_t ch = (uint8_t)(strtol(cmd.substring(p1 + 1, p2).c_str(), nullptr, 0) & 0x7F);
-  uint16_t nid = (uint16_t)(strtol((p3 > 0 ? cmd.substring(p2 + 1, p3) : cmd.substring(p2 + 1)).c_str(), nullptr, 0) & 0xFFFF);
+  uint16_t chVal = 0, nidVal = 0;
+  if (!parseHexU16(cmd.substring(p1 + 1, p2), chVal) || chVal > 0x7F ||
+      !parseHexU16(p3 > 0 ? cmd.substring(p2 + 1, p3) : cmd.substring(p2 + 1), nidVal)) {
+    logMqtt(String("sniff rejected invalid hex: ") + cmd);
+    return;
+  }
+  uint8_t ch = (uint8_t)chVal;
+  uint16_t nid = nidVal;
   uint32_t ms = 5000;
   bool doPoll = false;
   if (p3 > 0) {
@@ -1323,8 +1336,20 @@ static void handleCommand(const String &raw) {
     int p1 = cmd.indexOf(':');
     if (p1 > 0) {
       int p2 = cmd.indexOf(':', p1 + 1);
-      ch = (uint8_t)(strtol((p2 > 0 ? cmd.substring(p1 + 1, p2) : cmd.substring(p1 + 1)).c_str(), nullptr, 0) & 0x7F);
-      if (p2 > 0) nid = (uint16_t)(strtoul(cmd.substring(p2 + 1).c_str(), nullptr, 0) & 0xFFFF);
+      uint16_t chVal = 0;
+      if (!parseHexU16(p2 > 0 ? cmd.substring(p1 + 1, p2) : cmd.substring(p1 + 1), chVal) || chVal > 0x7F) {
+        logMqtt(String("monitor rejected invalid ch hex: ") + cmd);
+        return;
+      }
+      ch = (uint8_t)chVal;
+      if (p2 > 0) {
+        uint16_t nidVal = 0;
+        if (!parseHexU16(cmd.substring(p2 + 1), nidVal)) {
+          logMqtt(String("monitor rejected invalid nid hex: ") + cmd);
+          return;
+        }
+        nid = nidVal;
+      }
     }
     startMonitor(ch, nid);
     return;
@@ -1345,7 +1370,12 @@ static void handleCommand(const String &raw) {
     uint8_t ch = nidChannel;
     int p1 = cmd.indexOf(':');
     if (p1 > 0) {
-      ch = (uint8_t)(strtol(cmd.substring(p1 + 1).c_str(), nullptr, 0) & 0x7F);
+      uint16_t chVal = 0;
+      if (!parseHexU16(cmd.substring(p1 + 1), chVal) || chVal > 0x7F) {
+        logMqtt(String("ledcheck rejected invalid ch hex: ") + cmd);
+        return;
+      }
+      ch = (uint8_t)chVal;
     }
     runLedHealthCheck(ch);
     if (currentMode == MODE_IDLE) drawIdleScreen();
@@ -1379,9 +1409,21 @@ static void handleCommand(const String &raw) {
     int p2 = cmd.indexOf(':', p1 + 1);
     int p3 = (p2 > 0) ? cmd.indexOf(':', p2 + 1) : -1;
     String chStr = (p2 > 0) ? cmd.substring(p1 + 1, p2) : cmd.substring(p1 + 1);
-    nidChannel = (uint8_t)(strtol(chStr.c_str(), nullptr, 0) & 0x7F);
-    nidCurrentId = (p2 > 0) ? (uint32_t)(strtoul((p3 > 0 ? cmd.substring(p2 + 1, p3) : cmd.substring(p2 + 1)).c_str(), nullptr, 0) & 0xFFFF) : 0;
-    nidPass = (p3 > 0) ? (uint8_t)(strtoul(cmd.substring(p3 + 1).c_str(), nullptr, 0) % NUM_STRATEGIES) : 0;
+    uint16_t chVal = 0, startVal = 0;
+    if (!parseHexU16(chStr, chVal) || chVal > 0x7F) {
+      logMqtt(String("nid rejected invalid ch hex: ") + cmd);
+      return;
+    }
+    if (p2 > 0) {
+      String idStr = (p3 > 0) ? cmd.substring(p2 + 1, p3) : cmd.substring(p2 + 1);
+      if (!parseHexU16(idStr, startVal)) {
+        logMqtt(String("nid rejected invalid start_id hex: ") + cmd);
+        return;
+      }
+    }
+    nidChannel = (uint8_t)chVal;
+    nidCurrentId = (p2 > 0) ? (uint32_t)startVal : 0;
+    nidPass = (p3 > 0) ? (uint8_t)(strtoul(cmd.substring(p3 + 1).c_str(), nullptr, 10) % NUM_STRATEGIES) : 0;
     nidFound = false;
     nidCandidates = 0;
     nidIdsProbed = 0;
@@ -1545,7 +1587,11 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   client.setMaxPacketSize(768);
-  client.enableOTA(SPA_OTA_PASSWORD);
+#ifdef SPA_OTA_PASSWORD
+  if (SPA_OTA_PASSWORD[0] != '\0') {
+    client.enableOTA(SPA_OTA_PASSWORD);
+  }
+#endif
   drawIdleScreen();
 }
 

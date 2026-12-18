@@ -27,7 +27,9 @@
  *   State:
  *     - IntexSpa/availability       ("online" / "offline")
  *     - IntexSpa/state              (retained JSON: water_temp, target_temp, hvac_mode, hvac_action,
- *                                    power, filter, bubbles, sanitizer, sanitizer_hours, locked, error, ch, nid)
+ *                                    power, filter, bubbles, sanitizer, sanitizer_hours, locked,
+ *                                    error, last_error, ch, nid)
+ *     - IntexSpa/error              (retained bridge/command error string, "none" when clear)
  *     - IntexSpa/rssi               (Wi-Fi RSSI dBm, every 60s)
  *     - IntexSpa/debug/rx           (optional raw RX stream when debug=1)
  *     - IntexSpa/debug/log          (command/ACK diagnostics)
@@ -42,15 +44,16 @@
  *     - IntexSpa/cmd/probe_unlock   ("1" -> probe single-bit unlock codes if 0x0400 differs)
  *     - IntexSpa/cmd/wake           ("1" -> send 03 8E AA 3A)
  *     - IntexSpa/cmd/debug          ("1" / "0")
+ *     - IntexSpa/cmd/restart        ("1" -> ESP.restart)
+ *   Debug commands (disabled by default; enable with `-DSPA_ENABLE_DEBUG_CMDS`):
  *     - IntexSpa/cmd/raw_tx         (hex bytes to send raw over LC12s)
  *     - IntexSpa/cmd/config         ("<ch_hex>:<nid_hex>", persists to NVS)
- *     - IntexSpa/cmd/restart        ("1" -> ESP.restart)
  *
  * Configuration:
  *   Copy src/secrets.example.h to src/secrets.h and fill in your Wi-Fi, MQTT,
- *   DEFAULT_CHANNEL, and DEFAULT_NETWORK_ID (or set channel/NID at runtime via IntexSpa/cmd/config).
+ *   DEFAULT_CHANNEL, and DEFAULT_NETWORK_ID (and optional SPA_OTA_PASSWORD to enable OTA).
  *   Build with `-DUSE_TTGO_DISPLAY` for LilyGO TTGO T-Display V1.1 status LCD;
- *   omit for headless ESP32 boards (defaults to Yogui79 pinout: RX2=16, TX2=17, SET=18, CS=19).
+ *   omit for headless ESP32 boards (defaults to Yogui79 pinout: RX2=16, TX2=17, CS=18, SET=19).
  */
 
 #include <Arduino.h>
@@ -88,11 +91,7 @@
 #ifndef SPA_MQTT_PASSWORD
 #define SPA_MQTT_PASSWORD  "changeme"
 #endif
-#ifndef SPA_OTA_PASSWORD
-#define SPA_OTA_PASSWORD   "intexspaOTA"
-#endif
-
-#define FW_VERSION          "spa-2021-v2"
+#define FW_VERSION          "spa-2021-v3"
 #define RF_OFFLINE_MS       120000UL
 #ifndef DEFAULT_CHANNEL
 #define DEFAULT_CHANNEL    0x00
@@ -200,22 +199,40 @@ static uint8_t  pendingProxyFrame[16];
 static uint32_t pendingProxySendMs = 0;
 
 // Desired target control state (driven by MQTT commands)
-static int      goalTempC      = 0;     // 20..40 when active, 0 = idle
-static uint8_t  goalTempSteps  = 0;
-static uint32_t goalTempNextMs = 0;
+static int      goalTempC             = 0;     // 20..40 when active, 0 = idle
+static uint8_t  goalTempSteps         = 0;
+static uint32_t goalTempNextMs        = 0;
+static uint32_t goalTempWait0B01Ms    = 0;     // spa.last0B01Ms snapshot before last temp press
+static uint32_t goalTempWaitDeadlineMs = 0;
 
-static int8_t   goalPower      = -1;    // -1=none, 0=OFF, 1=ON
-static int8_t   goalHvacHeat   = -1;    // -1=none, 0=OFF, 1=HEAT
-static int8_t   goalBubbles    = -1;    // -1=none, 0=OFF, 1=ON
-static int8_t   goalFilter     = -1;    // -1=none, 0=OFF, 1=ON
-static int8_t   goalSanitizer  = -1;    // -1=none, 0=OFF, 1=ON (default), 3/5/8=ON exact hours
-static uint32_t sanWaitOffMs   = 0;     // deadline while waiting for blinking OFF to commit
-static bool     goalUnlock     = false;
-static bool     goalProbeUnlock = false;
-static uint16_t unlockBtnCode  = BTN_LOCK;
-static uint8_t  goalRetries       = 0;
-static uint8_t  goalUnlockRetries = 0;
-static uint32_t goalNextActMs     = 0;
+static int8_t   goalPower             = -1;    // -1=none, 0=OFF, 1=ON
+static int8_t   goalHvacHeat          = -1;    // -1=none, 0=OFF, 1=HEAT
+static int8_t   goalBubbles           = -1;    // -1=none, 0=OFF, 1=ON
+static int8_t   goalFilter            = -1;    // -1=none, 0=OFF, 1=ON
+static int8_t   goalSanitizer         = -1;    // -1=none, 0=OFF, 1=ON (default), 3/5/8=ON exact hours
+static uint32_t sanWaitOffMs          = 0;     // deadline while waiting for blinking OFF to commit
+static uint32_t goalSanWait0B01Ms     = 0;     // spa.last0B01Ms snapshot before last sanitizer press
+static uint32_t goalSanWaitDeadlineMs = 0;
+static bool     goalUnlock            = false;
+static bool     goalProbeUnlock       = false;
+static uint16_t unlockBtnCode         = BTN_LOCK;
+static uint8_t  goalRetries           = 0;
+static uint8_t  goalUnlockRetries     = 0;
+static uint32_t goalNextActMs         = 0;
+
+// Deferred non-goal MQTT actions (executed only from main loop, never inside holdButton)
+static bool     pendingWake           = false;
+static bool     pendingRestart        = false;
+#ifdef SPA_ENABLE_DEBUG_CMDS
+static bool     hasPendingRawTx       = false;
+static String   pendingRawTx          = "";
+static bool     hasPendingConfig      = false;
+static uint8_t  pendingConfigCh       = 0;
+static uint16_t pendingConfigNid      = 0;
+#endif
+
+// Bridge/command error surfaced to HA via IntexSpa/state (last_error) and IntexSpa/error
+static String   lastBridgeError       = "none";
 
 // RX framing buffer
 static uint8_t  rxBuf[128];
@@ -591,12 +608,12 @@ static void publishState(bool force) {
   const char *hvacMode = heaterOn ? "heat" : "off";
   const char *hvacAct  = spa.heaterHeating ? "heating" : (spa.heaterStandby ? "idle" : "off");
 
-  char json[340];
+  char json[420];
   if (spa.targetTempC >= 10 && spa.targetTempC <= 45) {
     snprintf(json, sizeof(json),
              "{\"water_temp\":%d,\"target_temp\":%d,\"hvac_mode\":\"%s\",\"hvac_action\":\"%s\","
              "\"power\":\"%s\",\"filter\":\"%s\",\"bubbles\":\"%s\",\"sanitizer\":\"%s\",\"sanitizer_hours\":%d,"
-             "\"locked\":\"%s\",\"error\":\"%s\",\"ch\":\"0x%02X\",\"nid\":\"0x%04X\"}",
+             "\"locked\":\"%s\",\"error\":\"%s\",\"last_error\":\"%s\",\"ch\":\"0x%02X\",\"nid\":\"0x%04X\"}",
              spa.waterTempC, spa.targetTempC, hvacMode, hvacAct,
              spa.powerOn ? "ON" : "OFF",
              spa.filterOn ? "ON" : "OFF",
@@ -605,12 +622,13 @@ static void publishState(bool force) {
              (int)spa.sanHours,
              spa.locked ? "ON" : "OFF",
              spa.errorCode.c_str(),
+             lastBridgeError.c_str(),
              rfChannel, rfNetId);
   } else {
     snprintf(json, sizeof(json),
              "{\"water_temp\":%d,\"hvac_mode\":\"%s\",\"hvac_action\":\"%s\","
              "\"power\":\"%s\",\"filter\":\"%s\",\"bubbles\":\"%s\",\"sanitizer\":\"%s\",\"sanitizer_hours\":%d,"
-             "\"locked\":\"%s\",\"error\":\"%s\",\"ch\":\"0x%02X\",\"nid\":\"0x%04X\"}",
+             "\"locked\":\"%s\",\"error\":\"%s\",\"last_error\":\"%s\",\"ch\":\"0x%02X\",\"nid\":\"0x%04X\"}",
              spa.waterTempC, hvacMode, hvacAct,
              spa.powerOn ? "ON" : "OFF",
              spa.filterOn ? "ON" : "OFF",
@@ -619,6 +637,7 @@ static void publishState(bool force) {
              (int)spa.sanHours,
              spa.locked ? "ON" : "OFF",
              spa.errorCode.c_str(),
+             lastBridgeError.c_str(),
              rfChannel, rfNetId);
   }
 
@@ -629,6 +648,38 @@ static void publishState(bool force) {
     lastPublishedJson = js;
     lastStatePubMs = millis();
   }
+}
+
+static void setBridgeError(const char *err) {
+  if (lastBridgeError == err) return;
+  lastBridgeError = err;
+  if (client.isConnected()) {
+    client.publish("IntexSpa/error", lastBridgeError, true);
+  }
+  publishState(true);
+}
+
+static void clearSubGoals() {
+  goalHvacHeat = -1;
+  goalBubbles = -1;
+  goalSanitizer = -1;
+  sanWaitOffMs = 0;
+  goalSanWait0B01Ms = 0;
+  goalSanWaitDeadlineMs = 0;
+  goalFilter = -1;
+  goalTempC = 0;
+  goalTempSteps = 0;
+  goalTempWait0B01Ms = 0;
+  goalTempWaitDeadlineMs = 0;
+}
+
+static void clearAllControlGoals() {
+  goalPower = -1;
+  clearSubGoals();
+  goalUnlock = false;
+  goalProbeUnlock = false;
+  goalUnlockRetries = 0;
+  goalRetries = 0;
 }
 
 static void drawLcd() {
@@ -881,19 +932,16 @@ static void stepControlGoals() {
   // Auto-unlock (up to 3 adaptive attempts) before executing any HA control command.
   // Never fire button presses while the panel is still locked.
   if (!spa.locked) {
+    if (goalUnlockRetries > 0 && lastBridgeError == "unlock_failed") {
+      setBridgeError("none");
+    }
     goalUnlockRetries = 0;
   } else {
     if ((int32_t)(now - goalNextActMs) >= 0) {
       if (goalUnlockRetries >= 3) {
         debugLog("Auto-unlock failed after 3 attempts -> aborting pending goals");
-        goalPower = -1;
-        goalHvacHeat = -1;
-        goalBubbles = -1;
-        goalSanitizer = -1;
-        goalFilter = -1;
-        goalTempC = 0;
-        goalUnlockRetries = 0;
-        goalRetries = 0;
+        clearAllControlGoals();
+        setBridgeError("unlock_failed");
         return;
       }
       bool forceFast = (goalUnlockRetries >= 1);
@@ -913,11 +961,13 @@ static void stepControlGoals() {
     if (spa.powerOn == want) {
       goalPower = -1;
       goalRetries = 0;
+      setBridgeError("none");
     } else if (isRfQuietWindow()) {
       if (goalRetries >= 4) {
         debugLog("goalPower timeout");
         goalPower = -1;
         goalRetries = 0;
+        setBridgeError("timeout_power");
       } else {
         sendButtonPress(BTN_POWER);
         goalRetries++;
@@ -939,11 +989,13 @@ static void stepControlGoals() {
     if (curHeat == wantHeat) {
       goalHvacHeat = -1;
       goalRetries = 0;
+      setBridgeError("none");
     } else if (isRfQuietWindow()) {
       if (goalRetries >= 4) {
         debugLog("goalHvacHeat timeout");
         goalHvacHeat = -1;
         goalRetries = 0;
+        setBridgeError("timeout_heater");
       } else {
         sendButtonPress(BTN_HEATER);
         goalRetries++;
@@ -964,11 +1016,13 @@ static void stepControlGoals() {
     if (spa.bubblesOn == want) {
       goalBubbles = -1;
       goalRetries = 0;
+      setBridgeError("none");
     } else if (isRfQuietWindow()) {
       if (goalRetries >= 4) {
         debugLog("goalBubbles timeout");
         goalBubbles = -1;
         goalRetries = 0;
+        setBridgeError("timeout_bubbles");
       } else {
         sendButtonPress(BTN_BUBBLES);
         goalRetries++;
@@ -980,6 +1034,13 @@ static void stepControlGoals() {
 
   // 4. Sanitizer goal (0=OFF, 1=ON default, 3/5/8=ON exact hours)
   if (goalSanitizer >= 0 && (int32_t)(now - goalNextActMs) >= 0) {
+    // Wait for a fresh 0B 01 display frame after the previous press (with fallback deadline)
+    if (goalSanWaitDeadlineMs != 0 && spa.last0B01Ms == goalSanWait0B01Ms &&
+        (int32_t)(now - goalSanWaitDeadlineMs) < 0) {
+      return;
+    }
+    goalSanWaitDeadlineMs = 0;
+
     bool wantOn = (goalSanitizer > 0);
     if (wantOn && !spa.powerOn) {
       goalPower = 1;
@@ -992,6 +1053,7 @@ static void stepControlGoals() {
         goalSanitizer = -1;
         sanWaitOffMs = 0;
         goalRetries = 0;
+        setBridgeError("none");
         return;
       }
       // If display is blinking OFF (12 12 00), STOP tapping and wait ~6-10s for spa to commit OFF
@@ -1005,6 +1067,7 @@ static void stepControlGoals() {
           goalSanitizer = -1;
           sanWaitOffMs = 0;
           goalRetries = 0;
+          setBridgeError("timeout_sanitizer");
         }
         return;
       }
@@ -1014,10 +1077,14 @@ static void stepControlGoals() {
           debugLog("goalSanitizer OFF timeout");
           goalSanitizer = -1;
           goalRetries = 0;
+          setBridgeError("timeout_sanitizer");
         } else {
+          goalSanWait0B01Ms = spa.last0B01Ms;
           sendButtonPress(BTN_SANITIZER);
           goalRetries++;
-          goalNextActMs = millis() + 750;
+          uint32_t afterMs = millis();
+          goalNextActMs = afterMs + 750;
+          goalSanWaitDeadlineMs = afterMs + 2200;
         }
       }
       return;
@@ -1027,6 +1094,7 @@ static void stepControlGoals() {
     if (!exactHrs && spa.sanitizerOn) {
       goalSanitizer = -1;
       goalRetries = 0;
+      setBridgeError("none");
       return;
     }
     if (exactHrs && spa.sanitizerOn && spa.sanEditVal == goalSanitizer) {
@@ -1034,11 +1102,13 @@ static void stepControlGoals() {
       proxyAckUntilMs = now + 12000;
       goalSanitizer = -1;
       goalRetries = 0;
+      setBridgeError("none");
       return;
     }
     if (exactHrs && spa.sanitizerOn && spa.sanEditVal < 0 && spa.sanHours == goalSanitizer && goalRetries > 0) {
       goalSanitizer = -1;
       goalRetries = 0;
+      setBridgeError("none");
       return;
     }
     if (isRfQuietWindow()) {
@@ -1046,10 +1116,14 @@ static void stepControlGoals() {
         debugLog(String("goalSanitizer(") + goalSanitizer + ") timeout");
         goalSanitizer = -1;
         goalRetries = 0;
+        setBridgeError("timeout_sanitizer");
       } else {
+        goalSanWait0B01Ms = spa.last0B01Ms;
         sendButtonPress(BTN_SANITIZER);
         goalRetries++;
-        goalNextActMs = millis() + 750;
+        uint32_t afterMs = millis();
+        goalNextActMs = afterMs + 750;
+        goalSanWaitDeadlineMs = afterMs + 2200;
       }
     }
     return;
@@ -1072,11 +1146,13 @@ static void stepControlGoals() {
     if (spa.filterOn == want) {
       goalFilter = -1;
       goalRetries = 0;
+      setBridgeError("none");
     } else if (isRfQuietWindow()) {
       if (goalRetries >= 6) {
         debugLog("goalFilter timeout");
         goalFilter = -1;
         goalRetries = 0;
+        setBridgeError("timeout_filter");
       } else {
         sendButtonPress(BTN_FILTER);
         goalRetries++;
@@ -1088,6 +1164,13 @@ static void stepControlGoals() {
 
   // 6. Target temperature stepping goal
   if (goalTempC > 0 && (int32_t)(now - goalTempNextMs) >= 0) {
+    // Wait for a fresh 0B 01 display frame after the previous press (with fallback deadline)
+    if (goalTempWaitDeadlineMs != 0 && spa.last0B01Ms == goalTempWait0B01Ms &&
+        (int32_t)(now - goalTempWaitDeadlineMs) < 0) {
+      return;
+    }
+    goalTempWaitDeadlineMs = 0;
+
     if (!spa.powerOn) {
       goalPower = 1;
       goalRetries = 0;
@@ -1097,12 +1180,21 @@ static void stepControlGoals() {
       debugLog(String("Reached target_temp=") + goalTempC);
       goalTempC = 0;
       goalTempSteps = 0;
+      setBridgeError("none");
+      return;
+    }
+    if (spa.targetTempC == 0 && goalTempSteps >= 1) {
+      debugLog("goalTemp aborted: target_temp unknown (non-C display?)");
+      goalTempC = 0;
+      goalTempSteps = 0;
+      setBridgeError("target_temp_unknown");
       return;
     }
     if (goalTempSteps >= 26) {
       debugLog(String("goalTemp timeout at cur=") + spa.targetTempC + " want=" + goalTempC);
       goalTempC = 0;
       goalTempSteps = 0;
+      setBridgeError("timeout_temp");
       return;
     }
     if (!spa.digitBlink && !isRfQuietWindow()) return;
@@ -1111,10 +1203,25 @@ static void stepControlGoals() {
     if (spa.targetTempC > 0 && goalTempC < spa.targetTempC) {
       btn = BTN_TEMP_DOWN;
     }
+    goalTempWait0B01Ms = spa.last0B01Ms;
     sendButtonPress(btn);
     goalTempSteps++;
-    goalTempNextMs = millis() + 340;
+    uint32_t afterMs = millis();
+    goalTempNextMs = afterMs + 340;
+    goalTempWaitDeadlineMs = afterMs + (spa.targetTempC == 0 ? 2500 : 1800);
   }
+}
+
+#ifdef SPA_ENABLE_DEBUG_CMDS
+static bool parseHexU16(const String &raw, uint16_t &out) {
+  String s = raw;
+  s.trim();
+  if (s.length() == 0) return false;
+  char *end = nullptr;
+  unsigned long val = strtoul(s.c_str(), &end, 16);
+  if (end == s.c_str() || *end != '\0' || val > 0xFFFFUL) return false;
+  out = (uint16_t)val;
+  return true;
 }
 
 static void handleRawTx(const String &hexArg) {
@@ -1140,12 +1247,14 @@ static void handleRawTx(const String &hexArg) {
   mySerial.flush();
   debugLog(String("raw_tx [") + n + "] " + toHexStr(tx, n));
 }
+#endif
 
 void onConnectionEstablished() {
   client.publish("IntexSpa/fw", FW_VERSION, true);
   client.publish("IntexSpa/ip", WiFi.localIP().toString(), true);
   client.publish("IntexSpa/lc12s_ver", lc12Version, true);
   client.publish("IntexSpa/rssi", String(WiFi.RSSI()), true);
+  client.publish("IntexSpa/error", lastBridgeError, true);
   debugLog(String("connected fw=") + FW_VERSION + " ip=" + WiFi.localIP().toString() +
            " wch=" + WiFi.channel() + " rssi=" + WiFi.RSSI() +
            " ch=0x" + String(rfChannel, HEX) + " nid=0x" + String(rfNetId, HEX));
@@ -1168,6 +1277,8 @@ void onConnectionEstablished() {
       goalTempC = t;
       goalTempSteps = 0;
       goalTempNextMs = 0;
+      goalTempWait0B01Ms = 0;
+      goalTempWaitDeadlineMs = 0;
       goalRetries = 0;
       debugLog(String("cmd target_temp=") + t);
     }
@@ -1175,8 +1286,17 @@ void onConnectionEstablished() {
 
   client.subscribe("IntexSpa/cmd/power", [](const String &p) {
     String v = p; v.trim(); v.toUpperCase();
-    if (v == "ON" || v == "1") { goalPower = 1; goalRetries = 0; goalNextActMs = 0; }
-    else if (v == "OFF" || v == "0") { goalPower = 0; goalRetries = 0; goalNextActMs = 0; }
+    if (v == "ON" || v == "1") {
+      goalPower = 1;
+      goalRetries = 0;
+      goalNextActMs = 0;
+    } else if (v == "OFF" || v == "0") {
+      // Clear pending sub-goals so they cannot turn power back on after an explicit OFF
+      clearSubGoals();
+      goalPower = 0;
+      goalRetries = 0;
+      goalNextActMs = 0;
+    }
     debugLog(String("cmd power=") + v);
   });
 
@@ -1189,11 +1309,11 @@ void onConnectionEstablished() {
 
   client.subscribe("IntexSpa/cmd/sanitizer", [](const String &p) {
     String v = p; v.trim(); v.toUpperCase();
-    if (v == "3" || v == "3H") { goalSanitizer = 3; sanWaitOffMs = 0; goalRetries = 0; goalNextActMs = 0; }
-    else if (v == "5" || v == "5H") { goalSanitizer = 5; sanWaitOffMs = 0; goalRetries = 0; goalNextActMs = 0; }
-    else if (v == "8" || v == "8H") { goalSanitizer = 8; sanWaitOffMs = 0; goalRetries = 0; goalNextActMs = 0; }
-    else if (v == "ON" || v == "1") { goalSanitizer = 1; sanWaitOffMs = 0; goalRetries = 0; goalNextActMs = 0; }
-    else if (v == "OFF" || v == "0") { goalSanitizer = 0; sanWaitOffMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    if (v == "3" || v == "3H") { goalSanitizer = 3; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    else if (v == "5" || v == "5H") { goalSanitizer = 5; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    else if (v == "8" || v == "8H") { goalSanitizer = 8; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    else if (v == "ON" || v == "1") { goalSanitizer = 1; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    else if (v == "OFF" || v == "0") { goalSanitizer = 0; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
     debugLog(String("cmd sanitizer=") + v);
   });
 
@@ -1213,7 +1333,7 @@ void onConnectionEstablished() {
   });
 
   client.subscribe("IntexSpa/cmd/wake", [](const String &p) {
-    if (p == "1" || p == "ON") wakeLinkIfAsleep();
+    if (p == "1" || p == "ON") pendingWake = true;
   });
 
   client.subscribe("IntexSpa/cmd/debug", [](const String &p) {
@@ -1221,27 +1341,32 @@ void onConnectionEstablished() {
     debugLog(String("debugRx=") + (debugRxEnabled ? "1" : "0"));
   });
 
+#ifdef SPA_ENABLE_DEBUG_CMDS
   client.subscribe("IntexSpa/cmd/raw_tx", [](const String &p) {
-    handleRawTx(p);
+    pendingRawTx = p;
+    hasPendingRawTx = true;
   });
 
   client.subscribe("IntexSpa/cmd/config", [](const String &p) {
     int sep = p.indexOf(':');
-    if (sep <= 0) return;
-    uint8_t ch = (uint8_t)(strtol(p.substring(0, sep).c_str(), nullptr, 0) & 0x7F);
-    uint16_t nid = (uint16_t)(strtoul(p.substring(sep + 1).c_str(), nullptr, 0) & 0xFFFF);
-    rfChannel = ch;
-    rfNetId = nid;
-    prefs.putUChar("rf_ch", rfChannel);
-    prefs.putUShort("rf_nid", rfNetId);
-    lc12Ready = configureLc12(rfChannel, rfNetId);
-    debugLog(String("reconfig ch=0x") + String(rfChannel, HEX) + " nid=0x" + String(rfNetId, HEX) +
-             " ack=" + (lc12Ready ? "1" : "0"));
-    publishState(true);
+    if (sep <= 0) {
+      debugLog("cmd/config ignored: expected <ch_hex>:<nid_hex>");
+      return;
+    }
+    uint16_t chVal = 0, nidVal = 0;
+    if (!parseHexU16(p.substring(0, sep), chVal) || chVal > 0x7F ||
+        !parseHexU16(p.substring(sep + 1), nidVal)) {
+      debugLog(String("cmd/config rejected invalid hex: ") + p);
+      return;
+    }
+    pendingConfigCh = (uint8_t)chVal;
+    pendingConfigNid = nidVal;
+    hasPendingConfig = true;
   });
+#endif
 
   client.subscribe("IntexSpa/cmd/restart", [](const String &p) {
-    if (p == "1" || p == "reset") ESP.restart();
+    if (p == "1" || p == "reset") pendingRestart = true;
   });
 }
 
@@ -1282,12 +1407,46 @@ void setup() {
 
   client.enableLastWillMessage("IntexSpa/availability", "offline", true);
   client.setMaxPacketSize(768);
-  client.enableOTA(SPA_OTA_PASSWORD);
+#ifdef SPA_OTA_PASSWORD
+  if (SPA_OTA_PASSWORD[0] != '\0') {
+    client.enableOTA(SPA_OTA_PASSWORD);
+  }
+#endif
 }
 
 void loop() {
   client.loop();
   pollSerialRx();
+
+  // Execute deferred MQTT actions strictly from main loop (never mid-holdButton)
+  if (pendingRestart) {
+    pendingRestart = false;
+    ESP.restart();
+  }
+#ifdef SPA_ENABLE_DEBUG_CMDS
+  if (hasPendingConfig) {
+    hasPendingConfig = false;
+    rfChannel = pendingConfigCh;
+    rfNetId = pendingConfigNid;
+    prefs.putUChar("rf_ch", rfChannel);
+    prefs.putUShort("rf_nid", rfNetId);
+    lc12Ready = configureLc12(rfChannel, rfNetId);
+    debugLog(String("reconfig ch=0x") + String(rfChannel, HEX) + " nid=0x" + String(rfNetId, HEX) +
+             " ack=" + (lc12Ready ? "1" : "0"));
+    publishState(true);
+  }
+#endif
+  if (pendingWake) {
+    pendingWake = false;
+    wakeLinkIfAsleep();
+  }
+#ifdef SPA_ENABLE_DEBUG_CMDS
+  if (hasPendingRawTx) {
+    hasPendingRawTx = false;
+    handleRawTx(pendingRawTx);
+  }
+#endif
+
   stepControlGoals();
 
   uint32_t now = millis();
