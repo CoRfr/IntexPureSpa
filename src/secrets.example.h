@@ -8,6 +8,7 @@
 #define SPA_MQTT_USER       "intex-spa"
 #define SPA_MQTT_PASSWORD   "changeme"
 // Leave empty (or comment out) to keep ArduinoOTA disabled; set a unique password to enable OTA.
+// Must be a quoted string literal (e.g. -DSPA_OTA_PASSWORD='"pw"' if passed via platformio.ini).
 #define SPA_OTA_PASSWORD    ""
 
 // Discovered LC12s RF Channel (0x00..0x7F) and Network ID (0x0000..0xFFFF).

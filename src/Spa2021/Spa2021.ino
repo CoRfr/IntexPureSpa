@@ -250,6 +250,7 @@ static volatile bool     gotBtnAck        = false;
 static volatile uint16_t lastBtnAck       = 0xFFFF;
 static volatile bool     gotWakeAck       = false;
 static volatile bool     sawTabletRelease = false;
+static uint32_t          lastBtnTxMs      = 0;
 
 static void drainSerial2() {
   while (mySerial.available()) mySerial.read();
@@ -470,6 +471,7 @@ static bool sendButtonPress(uint16_t code) {
   wakeLinkIfAsleep();
 
   bool pressAcked = false;
+  lastBtnTxMs = millis();
   for (int attempt = 0; attempt < 3; attempt++) {
     gotBtnAck = false;
     lastBtnAck = 0xFFFF;
@@ -944,9 +946,7 @@ static void stepControlGoals() {
   // Auto-unlock (up to 3 adaptive attempts) before executing any HA control command.
   // Never fire button presses while the panel is still locked.
   if (!spa.locked) {
-    if (goalUnlockRetries > 0) {
-      clearBridgeErrorIf("unlock_failed");
-    }
+    clearBridgeErrorIf("unlock_failed");
     goalUnlockRetries = 0;
   } else {
     if ((int32_t)(now - goalNextActMs) >= 0) {
@@ -1095,7 +1095,7 @@ static void stepControlGoals() {
           sendButtonPress(BTN_SANITIZER);
           goalRetries++;
           uint32_t afterMs = millis();
-          goalSanWaitAfterMs = afterMs;
+          goalSanWaitAfterMs = lastBtnTxMs;
           goalNextActMs = afterMs + 750;
           goalSanWaitDeadlineMs = afterMs + 2800;
         }
@@ -1134,7 +1134,7 @@ static void stepControlGoals() {
         sendButtonPress(BTN_SANITIZER);
         goalRetries++;
         uint32_t afterMs = millis();
-        goalSanWaitAfterMs = afterMs;
+        goalSanWaitAfterMs = lastBtnTxMs;
         goalNextActMs = afterMs + 750;
         goalSanWaitDeadlineMs = afterMs + 2800;
       }
@@ -1221,7 +1221,7 @@ static void stepControlGoals() {
     sendButtonPress(btn);
     goalTempSteps++;
     uint32_t afterMs = millis();
-    goalTempWaitAfterMs = afterMs;
+    goalTempWaitAfterMs = lastBtnTxMs;
     goalTempNextMs = afterMs + 340;
     goalTempWaitDeadlineMs = afterMs + 2800;
   }
@@ -1398,6 +1398,8 @@ void setup() {
   digitalWrite(DO_SET, HIGH);
 
   prefs.begin("spabridge", false);
+  // Precedence: debug builds prefer NVS > DEFAULT (cmd/config available);
+  // default builds prefer non-zero DEFAULT_* > NVS so secrets.h changes take effect.
 #ifdef SPA_ENABLE_DEBUG_CMDS
   rfChannel     = prefs.getUChar("rf_ch", DEFAULT_CHANNEL) & 0x7F;
   rfNetId       = prefs.getUShort("rf_nid", DEFAULT_NETWORK_ID);

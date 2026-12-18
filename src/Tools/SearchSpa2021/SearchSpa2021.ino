@@ -1580,7 +1580,13 @@ void setup() {
     nidFoundRsn = prefs.getString("found_rsn", "");
   } else if (prefs.getBool("nid_run", false)) {
     nidChannel = prefs.getUChar("nid_ch", 0x0C);
-    if (prefs.getString("nid_strat_ver", "") != NID_STRATEGY_VERSION) {
+    String strat = prefs.getString("nid_strat_ver", "");
+    if (strat.length() == 0 && prefs.getString("fw_ver", "").startsWith("search2021-v")) {
+      // Migrate v1/v2 devices without wiping in-flight marathon progress (same strategy table)
+      strat = NID_STRATEGY_VERSION;
+      prefs.putString("nid_strat_ver", strat);
+    }
+    if (strat != NID_STRATEGY_VERSION) {
       // Strategy table changed: start cleanly at 0x0000
       prefs.putString("nid_strat_ver", NID_STRATEGY_VERSION);
       prefs.putUChar("nid_pass", 0);
