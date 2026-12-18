@@ -92,7 +92,8 @@
 #define SPA_OTA_PASSWORD   "intexspaOTA"
 #endif
 
-#define FW_VERSION         "spa-2021-v1"
+#define FW_VERSION          "spa-2021-v2"
+#define RF_OFFLINE_MS       120000UL
 #ifndef DEFAULT_CHANNEL
 #define DEFAULT_CHANNEL    0x00
 #endif
@@ -212,8 +213,9 @@ static uint32_t sanWaitOffMs   = 0;     // deadline while waiting for blinking O
 static bool     goalUnlock     = false;
 static bool     goalProbeUnlock = false;
 static uint16_t unlockBtnCode  = BTN_LOCK;
-static uint8_t  goalRetries    = 0;
-static uint32_t goalNextActMs  = 0;
+static uint8_t  goalRetries       = 0;
+static uint8_t  goalUnlockRetries = 0;
+static uint32_t goalNextActMs     = 0;
 
 // RX framing buffer
 static uint8_t  rxBuf[128];
@@ -221,9 +223,10 @@ static size_t   rxLen         = 0;
 static uint32_t rxLastByteMs  = 0;
 
 // Pump ACK tracking
-static volatile bool     gotBtnAck  = false;
-static volatile uint16_t lastBtnAck = 0xFFFF;
-static volatile bool     gotWakeAck = false;
+static volatile bool     gotBtnAck        = false;
+static volatile uint16_t lastBtnAck       = 0xFFFF;
+static volatile bool     gotWakeAck       = false;
+static volatile bool     sawTabletRelease = false;
 
 static void drainSerial2() {
   while (mySerial.available()) mySerial.read();
@@ -473,25 +476,38 @@ static bool sendButtonPress(uint16_t code) {
 // Hold a button (used for ~4s Lock/Unlock).
 // When the physical tablet is asleep, match its ~105ms repeat cadence.
 // When the physical tablet is awake (e.g. docked), it eavesdrops on 04 02 ACKs and
-// injects 04 82 00 00 (Release), so switch to a tight 25ms burst to out-race it.
-static bool holdButton(uint16_t code, uint32_t durationMs, bool stopWhenUnlocked) {
-  bool tabletAwake = !spa.linkAsleep && spa.lastAck81Ms > 0 && ((millis() - spa.lastAck81Ms) <= 4500);
+// injects 04 82 00 00 (Release), so switch immediately to a tight 25ms burst to out-race it.
+static bool holdButton(uint16_t code, uint32_t durationMs, bool stopWhenUnlocked, bool forceFast = false) {
+  bool fastMode = forceFast || (!spa.linkAsleep && spa.lastAck81Ms > 0 && ((millis() - spa.lastAck81Ms) <= 4500));
   wakeLinkIfAsleep();
-  proxyAckUntilMs = millis() + durationMs + 5000;
+  proxyAckUntilMs = millis() + durationMs + 6000;
 
-  uint32_t cadenceMs = tabletAwake ? 25 : 105;
+  uint32_t cadenceMs = fastMode ? 25 : 105;
   uint32_t start = millis();
+  uint32_t endMs = start + durationMs;
   uint16_t sent = 0;
   uint16_t acked = 0;
   uint8_t startLedA = spa.ledA, startLedB = spa.ledB;
-  while ((uint32_t)(millis() - start) < durationMs) {
+  sawTabletRelease = false;
+  bool switchedFast = false;
+
+  while ((int32_t)(millis() - endMs) < 0) {
     if (stopWhenUnlocked && !spa.locked) break;
+    if (sawTabletRelease && !fastMode) {
+      fastMode = true;
+      switchedFast = true;
+      cadenceMs = 25;
+      // Ensure a full ~4.2s unbroken fast burst from the switch point
+      uint32_t minEnd = millis() + 4200;
+      if ((int32_t)(minEnd - endMs) > 0) endMs = minEnd;
+      proxyAckUntilMs = endMs + 5000;
+    }
     uint32_t iterStart = millis();
     gotBtnAck = false;
     lastBtnAck = 0xFFFF;
     sendRawBtnFrame(code);
     sent++;
-    if (tabletAwake) {
+    if (fastMode) {
       // Tight burst: drain RX briefly without stalling 90ms for ACK
       uint32_t elapsed = millis() - iterStart;
       if (elapsed < cadenceMs) {
@@ -512,10 +528,10 @@ static bool holdButton(uint16_t code, uint32_t durationMs, bool stopWhenUnlocked
   pumpRxUntil(150, BTN_RELEASE, false);
   pumpRxUntil(400, 0xFFFF, false);
 
-  char buf[160];
-  snprintf(buf, sizeof(buf), "hold_tx code=0x%04X awake=%d cad=%lu ms=%lu sent=%u ack=%u locked=%d led=%02X/%02X->%02X/%02X",
-           code, tabletAwake ? 1 : 0, (unsigned long)cadenceMs,
-           (unsigned long)(millis() - start), sent, acked,
+  char buf[180];
+  snprintf(buf, sizeof(buf), "hold_tx code=0x%04X fast=%d sw=%d rel=%d cad=%lu ms=%lu sent=%u ack=%u locked=%d led=%02X/%02X->%02X/%02X",
+           code, fastMode ? 1 : 0, switchedFast ? 1 : 0, sawTabletRelease ? 1 : 0,
+           (unsigned long)cadenceMs, (unsigned long)(millis() - start), sent, acked,
            spa.locked ? 1 : 0, startLedA, startLedB, spa.ledA, spa.ledB);
   debugLog(String(buf));
   return (!stopWhenUnlocked || !spa.locked);
@@ -564,7 +580,7 @@ static bool isRfQuietWindow() {
 static void publishState(bool force) {
   if (!client.isConnected()) return;
 
-  bool rfOnline = spa.valid && ((millis() - spa.lastRxMs) < 45000);
+  bool rfOnline = spa.valid && ((millis() - spa.lastRxMs) < RF_OFFLINE_MS);
   if (force || rfOnline != lastPublishedAvail) {
     client.publish("IntexSpa/availability", rfOnline ? "online" : "offline", true);
     lastPublishedAvail = rfOnline;
@@ -621,7 +637,7 @@ static void drawLcd() {
   if (now - lastLcdDrawMs < 500) return;
   lastLcdDrawMs = now;
 
-  bool rfOk = spa.valid && ((now - spa.lastRxMs) < 45000);
+  bool rfOk = spa.valid && ((now - spa.lastRxMs) < RF_OFFLINE_MS);
   uint16_t hdrBg = !rfOk ? TFT_MAROON : (spa.heaterHeating ? TFT_RED : (spa.heaterStandby ? TFT_DARKGREEN : TFT_NAVY));
 
   tft.fillScreen(TFT_BLACK);
@@ -708,6 +724,13 @@ static void handleIncomingFrame(const uint8_t *f, size_t len) {
   if (L == 0x04 && type == 0x02) {
     lastBtnAck = ((uint16_t)f[6] << 8) | f[7];
     gotBtnAck = true;
+    spa.lastRxMs = now;
+    return;
+  }
+
+  // Physical tablet button Release frame (04 82 00 00) — signals tablet is awake & cancelling holds
+  if (L == 0x04 && type == 0x82 && f[6] == 0x00 && f[7] == 0x00) {
+    sawTabletRelease = true;
     spa.lastRxMs = now;
     return;
   }
@@ -855,15 +878,33 @@ static void stepControlGoals() {
                   goalSanitizer >= 0 || goalFilter >= 0 || goalTempC > 0);
   if (!anyGoal) return;
 
-  // Auto-unlock attempt if panel is locked before executing any HA control command
-  if (spa.locked && (int32_t)(now - goalNextActMs) >= 0) {
-    if (goalRetries == 0) {
-      debugLog(String("Panel locked -> attempting auto-unlock (hold 0x") + String(unlockBtnCode, HEX) + " 5.2s)");
-      holdButton(unlockBtnCode, 5200, true);
-      goalRetries++;
-      goalNextActMs = millis() + 500;
-      return;
+  // Auto-unlock (up to 3 adaptive attempts) before executing any HA control command.
+  // Never fire button presses while the panel is still locked.
+  if (!spa.locked) {
+    goalUnlockRetries = 0;
+  } else {
+    if ((int32_t)(now - goalNextActMs) >= 0) {
+      if (goalUnlockRetries >= 3) {
+        debugLog("Auto-unlock failed after 3 attempts -> aborting pending goals");
+        goalPower = -1;
+        goalHvacHeat = -1;
+        goalBubbles = -1;
+        goalSanitizer = -1;
+        goalFilter = -1;
+        goalTempC = 0;
+        goalUnlockRetries = 0;
+        goalRetries = 0;
+        return;
+      }
+      bool forceFast = (goalUnlockRetries >= 1);
+      uint32_t durMs = (goalUnlockRetries == 2) ? 6200 : 5200;
+      debugLog(String("Panel locked -> auto-unlock attempt ") + (goalUnlockRetries + 1) + "/3" +
+               (forceFast ? " (fast 25ms)" : ""));
+      holdButton(unlockBtnCode, durMs, true, forceFast);
+      goalUnlockRetries++;
+      goalNextActMs = millis() + (spa.locked ? 800 : 400);
     }
+    return;
   }
 
   // 1. Power goal
@@ -1255,7 +1296,7 @@ void loop() {
     debugLog("Boot init: waking sleeping RF link to fetch initial state");
     wakeLinkIfAsleep();
   }
-  if (spa.valid && lastPublishedAvail && (now - spa.lastRxMs >= 45000)) {
+  if (spa.valid && lastPublishedAvail && (now - spa.lastRxMs >= RF_OFFLINE_MS)) {
     publishState(true);
   }
   if (spa.valid && client.isConnected() && (now - lastStatePubMs >= 60000)) {
