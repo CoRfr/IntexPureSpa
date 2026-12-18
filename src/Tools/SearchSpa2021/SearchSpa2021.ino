@@ -65,7 +65,13 @@
 #ifndef SPA_MQTT_PASSWORD
 #define SPA_MQTT_PASSWORD  "changeme"
 #endif
+#ifndef SPA_OTA_PASSWORD
+#warning "SPA_OTA_PASSWORD is not defined - ArduinoOTA is disabled"
+#define SPA_OTA_PASSWORD      ""
+#endif
+
 #define FW_VERSION            "search2021-v2"
+#define NID_STRATEGY_VERSION  "v1"
 #define mySerial              Serial2
 #ifndef PIN_RX2
 #define PIN_RX2               16
@@ -192,6 +198,8 @@ static String toHexStr(const uint8_t *buf, size_t len) {
   if (len > cap) s += " ...";
   return s;
 }
+
+static bool otaEnabled = false;
 
 static void logMqtt(const String &msg) {
   Serial.println(msg);
@@ -1400,6 +1408,7 @@ static void handleCommand(const String &raw) {
   if (cmd.startsWith("sniff:")) {
     currentMode = MODE_IDLE;
     prefs.putBool("nid_run", false);
+    prefs.putBool("mon_run", false);
     runSniffCmd(cmd);
     return;
   }
@@ -1433,6 +1442,7 @@ static void handleCommand(const String &raw) {
     prefs.putUChar("nid_pass", nidPass);
     prefs.putULong("next_id", nidCurrentId);
     prefs.putBool("nid_run", true);
+    prefs.putBool("mon_run", false);
     prefs.putBool("found", false);
 
     currentMode = MODE_RUN_NID;
@@ -1459,12 +1469,13 @@ void onConnectionEstablished() {
   client.publish("IntexSpa/chsearch/lc12s_ver", lc12Version, true);
   client.publish("IntexSpa/chsearch/fw", FW_VERSION, true);
 
-  char bmsg[140];
+  char bmsg[160];
   snprintf(bmsg, sizeof(bmsg),
-           "connected fw=%s ip=%s wch=%d bssid=%s rssi=%d rst=%d mode=%d pass=%u id=0x%04X",
+           "connected fw=%s ip=%s wch=%d bssid=%s rssi=%d rst=%d mode=%d pass=%u id=0x%04X ota=%s",
            FW_VERSION, WiFi.localIP().toString().c_str(), WiFi.channel(),
            WiFi.BSSIDstr().c_str(), WiFi.RSSI(), (int)esp_reset_reason(),
-           (int)currentMode, nidPass, (unsigned)(nidCurrentId & 0xFFFF));
+           (int)currentMode, nidPass, (unsigned)(nidCurrentId & 0xFFFF),
+           otaEnabled ? "enabled" : "disabled");
   logMqtt(String(bmsg));
 
   const NidStrategy &st = STRATEGIES[nidPass % NUM_STRATEGIES];
@@ -1569,9 +1580,9 @@ void setup() {
     nidFoundRsn = prefs.getString("found_rsn", "");
   } else if (prefs.getBool("nid_run", false)) {
     nidChannel = prefs.getUChar("nid_ch", 0x0C);
-    if (prefs.getString("fw_ver", "") != FW_VERSION) {
-      // Strategy table changed across firmware versions: start cleanly at 0x0000
-      prefs.putString("fw_ver", FW_VERSION);
+    if (prefs.getString("nid_strat_ver", "") != NID_STRATEGY_VERSION) {
+      // Strategy table changed: start cleanly at 0x0000
+      prefs.putString("nid_strat_ver", NID_STRATEGY_VERSION);
       prefs.putUChar("nid_pass", 0);
       prefs.putULong("next_id", 0);
       prefs.putULong("nid_loop", 0);
@@ -1582,16 +1593,18 @@ void setup() {
     nidStartMs   = millis();
     currentMode  = MODE_RUN_NID;
   } else {
-    prefs.putString("fw_ver", FW_VERSION);
+    prefs.putString("nid_strat_ver", NID_STRATEGY_VERSION);
   }
 
   WiFi.mode(WIFI_STA);
   client.setMaxPacketSize(768);
-#ifdef SPA_OTA_PASSWORD
-  if (SPA_OTA_PASSWORD[0] != '\0') {
-    client.enableOTA(SPA_OTA_PASSWORD);
+  const char *otaPass = "" SPA_OTA_PASSWORD;
+  if (otaPass[0] != '\0') {
+    client.enableOTA(otaPass);
+    otaEnabled = true;
+  } else {
+    Serial.println("ArduinoOTA disabled (SPA_OTA_PASSWORD empty)");
   }
-#endif
   drawIdleScreen();
 }
 

@@ -75,7 +75,7 @@ Payload bytes `[6..7]` are a big-endian 16-bit button bitmask, followed ~65–80
 
 ## 3. Building & Flashing (PlatformIO)
 
-1. Copy `src/secrets.example.h` → `src/secrets.h` and set your Wi-Fi, MQTT, and (once discovered) `DEFAULT_CHANNEL` / `DEFAULT_NETWORK_ID`. Leave `SPA_OTA_PASSWORD` empty to keep OTA disabled, or set a strong unique password to enable ArduinoOTA. Optional debug MQTT commands (`IntexSpa/cmd/raw_tx`, `IntexSpa/cmd/config`) are disabled by default and can be enabled at compile time with `-DSPA_ENABLE_DEBUG_CMDS`.
+1. Copy `src/secrets.example.h` → `src/secrets.h` and set your Wi-Fi, MQTT, and (once discovered) `DEFAULT_CHANNEL` / `DEFAULT_NETWORK_ID`. **Note:** ArduinoOTA is disabled by default unless `SPA_OTA_PASSWORD` is explicitly set to a non-empty string in `src/secrets.h` (if upgrading from an earlier build that relied on a default OTA password, define `SPA_OTA_PASSWORD` before flashing so OTA remains enabled). Optional debug MQTT commands (`IntexSpa/cmd/raw_tx`, `IntexSpa/cmd/config`) are disabled by default and can be enabled at compile time with `-DSPA_ENABLE_DEBUG_CMDS`.
 2. Build with PlatformIO:
 
 ```bash
