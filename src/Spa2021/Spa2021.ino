@@ -96,7 +96,9 @@
 #define SPA_OTA_PASSWORD   ""
 #endif
 
-#define FW_VERSION          "spa-2021-v3"
+#define FW_VERSION          "spa-2021-v4"
+#define TEMP_EDIT_SETTLE_MS 5000  // ignore display water temp == setpoint this long after an edit blink
+#define SAN_OFF_SETTLE_MS   3500  // after the OFF blink ends, wait this long for the LED to drop
 #define RF_OFFLINE_MS       120000UL
 #ifndef DEFAULT_CHANNEL
 #define DEFAULT_CHANNEL    0x00
@@ -182,6 +184,7 @@ struct SpaState {
   uint32_t lastRxMs       = 0;
   uint32_t lastAck81Ms    = 0;
   uint32_t last0B01Ms     = 0;
+  uint32_t lastTempBlinkMs = 0; // last 0B 01 frame showing a blinking setpoint
   uint32_t rxFrameCount   = 0;
 };
 
@@ -216,6 +219,7 @@ static int8_t   goalBubbles           = -1;    // -1=none, 0=OFF, 1=ON
 static int8_t   goalFilter            = -1;    // -1=none, 0=OFF, 1=ON
 static int8_t   goalSanitizer         = -1;    // -1=none, 0=OFF, 1=ON (default), 3/5/8=ON exact hours
 static uint32_t sanWaitOffMs          = 0;     // deadline while waiting for blinking OFF to commit
+static uint32_t sanOffSettleMs        = 0;     // settle deadline once the OFF blink has ended
 static uint32_t goalSanWaitAfterMs    = 0;     // millis() snapshot after last sanitizer press
 static uint32_t goalSanWaitDeadlineMs = 0;
 static bool     otaEnabled            = false;
@@ -678,6 +682,7 @@ static void clearSubGoals() {
   goalBubbles = -1;
   goalSanitizer = -1;
   sanWaitOffMs = 0;
+  sanOffSettleMs = 0;
   goalSanWaitAfterMs = 0;
   goalSanWaitDeadlineMs = 0;
   goalFilter = -1;
@@ -855,10 +860,15 @@ static void handleIncomingFrame(const uint8_t *f, size_t len) {
     if (d0 == 0x0B && d1 <= 9 && d2 <= 9) {
       int degC = (int)d2 * 10 + (int)d1;
       if (degC >= 5 && degC <= 45) {
-        if (!spa.digitBlink) {
-          spa.waterTempC = degC;
-        } else if (degC >= 10 && degC <= 40) {
-          spa.targetTempC = degC;
+        if (spa.digitBlink) {
+          spa.lastTempBlinkMs = now;
+          if (degC >= 10 && degC <= 40) spa.targetTempC = degC;
+        } else {
+          // When the setpoint edit blink ends, the panel sends one more frame that still
+          // shows the setpoint digits with the blink flag cleared. Don't take it as water temp.
+          bool afterEdit = (spa.lastTempBlinkMs != 0 &&
+                            (uint32_t)(now - spa.lastTempBlinkMs) < TEMP_EDIT_SETTLE_MS);
+          if (!(afterEdit && degC == spa.targetTempC)) spa.waterTempC = degC;
         }
       }
       spa.pendingErr = "none";
@@ -1065,6 +1075,7 @@ static void stepControlGoals() {
         debugLog("Sanitizer OFF confirmed");
         goalSanitizer = -1;
         sanWaitOffMs = 0;
+        sanOffSettleMs = 0;
         goalRetries = 0;
         clearBridgeErrorIf("timeout_sanitizer");
         return;
@@ -1084,7 +1095,15 @@ static void stepControlGoals() {
         }
         return;
       }
+      if (sanWaitOffMs != 0) {
+        // The OFF blink just ended. The first frame after the commit can still show the
+        // sanitizer LED on; pressing now would re-arm 3H. Wait for the LED to drop first.
+        if (sanOffSettleMs == 0) sanOffSettleMs = now + SAN_OFF_SETTLE_MS;
+        if ((int32_t)(now - sanOffSettleMs) < 0) return;
+        debugLog("Sanitizer still ON after OFF commit -> retrying");
+      }
       sanWaitOffMs = 0;
+      sanOffSettleMs = 0;
       if (isRfQuietWindow()) {
         if (goalRetries >= 8) {
           debugLog("goalSanitizer OFF timeout");
@@ -1325,11 +1344,11 @@ void onConnectionEstablished() {
 
   client.subscribe("IntexSpa/cmd/sanitizer", [](const String &p) {
     String v = p; v.trim(); v.toUpperCase();
-    if (v == "3" || v == "3H") { goalSanitizer = 3; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
-    else if (v == "5" || v == "5H") { goalSanitizer = 5; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
-    else if (v == "8" || v == "8H") { goalSanitizer = 8; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
-    else if (v == "ON" || v == "1") { goalSanitizer = 1; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
-    else if (v == "OFF" || v == "0") { goalSanitizer = 0; sanWaitOffMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    if (v == "3" || v == "3H") { goalSanitizer = 3; sanWaitOffMs = 0; sanOffSettleMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    else if (v == "5" || v == "5H") { goalSanitizer = 5; sanWaitOffMs = 0; sanOffSettleMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    else if (v == "8" || v == "8H") { goalSanitizer = 8; sanWaitOffMs = 0; sanOffSettleMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    else if (v == "ON" || v == "1") { goalSanitizer = 1; sanWaitOffMs = 0; sanOffSettleMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
+    else if (v == "OFF" || v == "0") { goalSanitizer = 0; sanWaitOffMs = 0; sanOffSettleMs = 0; goalSanWaitDeadlineMs = 0; goalRetries = 0; goalNextActMs = 0; }
     debugLog(String("cmd sanitizer=") + v);
   });
 
